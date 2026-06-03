@@ -1,0 +1,198 @@
+'use strict';
+
+/**
+ * SshHost — an SSH-backed terminal session implementing the SAME interface as
+ * PtyHost (start / on('data'|'exit') / write / resize / dispose / pid), so it
+ * drops straight into the same Electron IPC bridge (attachPtyToIpc).
+ *
+ * Like PuTTY, missing credentials are prompted FOR IN THE TERMINAL: if no
+ * username is configured it asks "login as:", and if there's no key/password it
+ * asks for the password (input hidden). Server-driven keyboard-interactive
+ * prompts are likewise echoed to the terminal and answered from typed input.
+ *
+ * ssh2 is a (lazy, optional) peer dependency, like node-pty for PtyHost.
+ */
+
+const DEFAULT_OPTIONS = {
+  host: 'localhost',
+  port: 22,
+  username: undefined,
+  password: undefined,
+  privateKey: undefined,   // string or Buffer (PEM)
+  passphrase: undefined,
+  term: 'xterm-256color',
+  cols: 80,
+  rows: 24,
+  readyTimeout: 20000,
+  keepaliveInterval: 15000,
+};
+
+class SshHost {
+  constructor(options = {}) {
+    this._options = Object.assign({}, DEFAULT_OPTIONS, options);
+    this._ssh2 = options.ssh2 || require('ssh2');
+    this._conn = null;
+    this._stream = null;
+    this._listeners = { data: [], exit: [] };
+    this._disposed = false;
+    this._exited = false;
+    this._lineResolve = null;   // active in-terminal line prompt
+    this._lineBuf = '';
+    this._lineEcho = true;
+  }
+
+  start() {
+    if (this._conn || this._disposed) return this;
+    this._begin().catch((e) => this._fail(e));
+    return this;
+  }
+
+  // Collect any missing credentials in the terminal, then connect.
+  async _begin() {
+    const o = this._options;
+    if (!o.username) {
+      o.username = (await this._readLine('login as: ', true)).trim();
+      if (this._disposed) return;
+      if (!o.username) { this._fail(new Error('No username given')); return; }
+    }
+    if (!o.privateKey && !o.password) {
+      o.password = await this._readLine(`${o.username}@${o.host}'s password: `, false);
+      if (this._disposed) return;
+    }
+    this._connect();
+  }
+
+  _connect() {
+    const o = this._options;
+    const { Client } = this._ssh2;
+    const conn = new Client();
+    this._conn = conn;
+
+    conn.on('ready', () => {
+      conn.shell({ term: o.term, cols: o.cols, rows: o.rows }, (err, stream) => {
+        if (err) { this._fail(err); return; }
+        this._stream = stream;
+        stream.on('data', (d) => this._emit('data', d.toString('utf8')));
+        if (stream.stderr) stream.stderr.on('data', (d) => this._emit('data', d.toString('utf8')));
+        stream.on('close', () => this._end(0));
+      });
+    });
+
+    conn.on('keyboard-interactive', (_name, _instr, _lang, prompts, finish) => {
+      this._answerPrompts(prompts, finish);
+    });
+
+    conn.on('error', (err) => this._fail(err));
+    conn.on('end', () => this._end(0));
+    conn.on('close', () => this._end(0));
+
+    const auth = {
+      host: o.host,
+      port: o.port || 22,
+      username: o.username,
+      readyTimeout: o.readyTimeout,
+      keepaliveInterval: o.keepaliveInterval,
+      tryKeyboard: true,
+    };
+    if (o.privateKey) { auth.privateKey = o.privateKey; if (o.passphrase) auth.passphrase = o.passphrase; }
+    if (o.password) auth.password = o.password;
+
+    this._emit('data', `\r\nConnecting to ${o.host}:${auth.port} …\r\n`);
+    try { conn.connect(auth); } catch (e) { this._fail(e); }
+  }
+
+  async _answerPrompts(prompts, finish) {
+    const o = this._options;
+    const answers = [];
+    for (const p of prompts) {
+      if (o.password && /password|passphrase/i.test(p.prompt)) answers.push(o.password);
+      else answers.push(await this._readLine(p.prompt, !!p.echo));
+      if (this._disposed) return;
+    }
+    finish(answers);
+  }
+
+  // Prompt in the terminal and resolve with the typed line.
+  _readLine(prompt, echo) {
+    return new Promise((resolve) => {
+      this._emit('data', prompt);
+      this._lineBuf = '';
+      this._lineEcho = echo;
+      this._lineResolve = resolve;
+    });
+  }
+
+  _handleLineInput(data) {
+    for (const ch of String(data)) {
+      const code = ch.charCodeAt(0);
+      if (ch === '\r' || ch === '\n') {
+        this._emit('data', '\r\n');
+        const line = this._lineBuf;
+        this._lineBuf = '';
+        const resolve = this._lineResolve;
+        this._lineResolve = null;
+        if (resolve) resolve(line);
+        return;
+      } else if (code === 127 || code === 8) { // DEL / Backspace
+        if (this._lineBuf.length) { this._lineBuf = this._lineBuf.slice(0, -1); if (this._lineEcho) this._emit('data', '\b \b'); }
+      } else if (code >= 32) {
+        this._lineBuf += ch;
+        if (this._lineEcho) this._emit('data', ch);
+      }
+    }
+  }
+
+  on(event, cb) {
+    if (!this._listeners[event]) throw new Error(`SshHost: unknown event "${event}"`);
+    this._listeners[event].push(cb);
+    return () => this.off(event, cb);
+  }
+  off(event, cb) {
+    const arr = this._listeners[event];
+    if (!arr) return;
+    const i = arr.indexOf(cb);
+    if (i !== -1) arr.splice(i, 1);
+  }
+
+  write(data) {
+    if (this._lineResolve) { this._handleLineInput(data); return; }
+    if (this._stream) this._stream.write(data);
+  }
+
+  resize(cols, rows) {
+    if (!cols || !rows) return;
+    this._options.cols = cols; this._options.rows = rows;
+    if (this._stream) { try { this._stream.setWindow(rows, cols, 0, 0); } catch (_) {} }
+  }
+
+  get pid() { return null; }
+
+  dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
+    if (this._lineResolve) { const r = this._lineResolve; this._lineResolve = null; r(''); }
+    try { if (this._stream) this._stream.end(); } catch (_) {}
+    try { if (this._conn) this._conn.end(); } catch (_) {}
+    this._stream = null; this._conn = null;
+    this._listeners = { data: [], exit: [] };
+  }
+
+  _fail(err) {
+    this._emit('data', `\r\n*** ${err && err.message ? err.message : err} ***\r\n`);
+    this._end(1);
+  }
+
+  _end(code) {
+    if (this._exited) return;
+    this._exited = true;
+    this._emit('exit', { exitCode: code, signal: undefined });
+  }
+
+  _emit(event, payload) {
+    for (const cb of this._listeners[event].slice()) {
+      try { cb(payload); } catch (err) { console.error(err); }
+    }
+  }
+}
+
+module.exports = { SshHost, DEFAULT_OPTIONS };

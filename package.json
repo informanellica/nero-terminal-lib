@@ -1,0 +1,54 @@
+{
+  "name": "nero-terminal-lib",
+  "version": "0.1.0",
+  "description": "Transport-agnostic terminal core (node-pty backend + xterm.js frontend) with an Electron IPC adapter. Embeddable in Electron apps such as nero-file-transfer and vanilla-closedcode.",
+  "license": "MIT",
+  "author": "Informanellica",
+  "type": "commonjs",
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./backend": "./src/backend/pty-host.js",
+    "./ssh": "./src/backend/ssh-host.js",
+    "./frontend": "./src/frontend/terminal-view.mjs",
+    "./main": "./src/transport/electron-main.js",
+    "./preload": "./src/transport/electron-preload.js",
+    "./renderer": "./src/transport/electron-renderer.mjs"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "example": "electron example/electron/main.js",
+    "rebuild": "electron-rebuild -f -w node-pty",
+    "smoke": "node example/smoke-backend.js",
+    "smoke:electron": "electron example/electron/smoke/main.js"
+  },
+  "peerDependencies": {
+    "@xterm/addon-fit": ">=0.10.0",
+    "@xterm/xterm": ">=5.5.0",
+    "node-pty": ">=1.0.0",
+    "ssh2": ">=1.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@xterm/xterm": {
+      "optional": true
+    },
+    "@xterm/addon-fit": {
+      "optional": true
+    },
+    "node-pty": {
+      "optional": true
+    },
+    "ssh2": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@electron/rebuild": "^3.7.2",
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/xterm": "^5.5.0",
+    "electron": "^33.4.11",
+    "node-pty": "^1.1.0"
+  }
+}

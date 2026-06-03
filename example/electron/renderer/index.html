@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'" />
+  <title>nero-terminal-lib · example</title>
+  <link rel="stylesheet" href="../../../node_modules/@xterm/xterm/css/xterm.css" />
+  <style>
+    html, body { height: 100%; margin: 0; background: #000; }
+    #terminal { position: absolute; inset: 0; padding: 4px; }
+  </style>
+</head>
+<body>
+  <div id="terminal"></div>
+  <!-- xterm UMD globals: window.Terminal, window.FitAddon -->
+  <script src="../../../node_modules/@xterm/xterm/lib/xterm.js"></script>
+  <script src="../../../node_modules/@xterm/addon-fit/lib/addon-fit.js"></script>
+  <script type="module" src="renderer.js"></script>
+</body>
+</html>
