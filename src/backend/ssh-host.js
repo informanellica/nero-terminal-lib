@@ -23,6 +23,9 @@ const DEFAULT_OPTIONS = {
   term: 'xterm-256color',
   cols: 80,
   rows: 24,
+  x11: false,            // request X11 forwarding for the shell
+  x11Host: '127.0.0.1',  // local X server to forward to (e.g. VcXsrv)
+  x11Port: 6000,         // 6000 + display number
   readyTimeout: 20000,
   keepaliveInterval: 15000,
 };
@@ -69,7 +72,9 @@ class SshHost {
     this._conn = conn;
 
     conn.on('ready', () => {
-      conn.shell({ term: o.term, cols: o.cols, rows: o.rows }, (err, stream) => {
+      const shellOpts = { term: o.term, cols: o.cols, rows: o.rows };
+      if (o.x11) shellOpts.x11 = { single: false, screen: 0 };
+      conn.shell(shellOpts, (err, stream) => {
         if (err) { this._fail(err); return; }
         this._stream = stream;
         stream.on('data', (d) => this._emit('data', d.toString('utf8')));
@@ -77,6 +82,23 @@ class SshHost {
         stream.on('close', () => this._end(0));
       });
     });
+
+    // X11 forwarding: when the remote opens an X11 channel, pipe it to the local
+    // X server (e.g. VcXsrv on Windows). Requires `x11: true` on the session.
+    if (o.x11) {
+      conn.on('x11', (info, accept, reject) => {
+        const net = require('net');
+        const xsock = net.connect(o.x11Port, o.x11Host, () => {
+          const ch = accept();
+          ch.pipe(xsock);
+          xsock.pipe(ch);
+        });
+        xsock.on('error', (e) => {
+          this._emit('data', `\r\n*** X11 forward failed: ${e.message} — is a local X server running on ${o.x11Host}:${o.x11Port}? ***\r\n`);
+          try { reject(); } catch (_) {}
+        });
+      });
+    }
 
     conn.on('keyboard-interactive', (_name, _instr, _lang, prompts, finish) => {
       this._answerPrompts(prompts, finish);
