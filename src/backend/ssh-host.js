@@ -77,6 +77,97 @@ function resolveX11Target(o) {
   return { type: 'tcp', host: o.x11Host, port: o.x11Port };
 }
 
+const X11_COOKIE_NAME = 'MIT-MAGIC-COOKIE-1';
+
+/** Local display number from a DISPLAY value (digits after the last `:`). */
+function x11DisplayNumber(display) {
+  if (!display) return '0';
+  const i = display.lastIndexOf(':');
+  if (i === -1) return '0';
+  const n = display.slice(i + 1).split('.')[0];
+  return /^\d+$/.test(n) ? n : '0';
+}
+
+/**
+ * Read the local `MIT-MAGIC-COOKIE-1` for the current display from the
+ * Xauthority file (`$XAUTHORITY` or `~/.Xauthority`), parsed directly so we
+ * don't depend on an `xauth` binary being on PATH. The cookie of the entry
+ * matching `$DISPLAY`'s number is preferred, otherwise the first cookie found.
+ * @returns {Buffer|null} the cookie bytes, or `null` if none is available.
+ */
+function readLocalX11Cookie() {
+  try {
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const file = process.env.XAUTHORITY || path.join(os.homedir(), '.Xauthority');
+    const buf = fs.readFileSync(file);
+    const want = x11DisplayNumber(process.env.DISPLAY);
+    let o = 0;
+    let fallback = null;
+    // Each entry: family(2) addr(len2+n) number(len2+n) name(len2+n) data(len2+n), big-endian.
+    const field = () => {
+      if (o + 2 > buf.length) return null;
+      const len = buf.readUInt16BE(o); o += 2;
+      if (o + len > buf.length) return null;
+      const b = buf.subarray(o, o + len); o += len; return b;
+    };
+    while (o + 2 <= buf.length) {
+      o += 2; // family
+      const addr = field(); const num = field(); const name = field(); const data = field();
+      if (addr === null || num === null || name === null || data === null) break;
+      if (name.toString('latin1') === X11_COOKIE_NAME) {
+        if (num.toString('latin1') === want) return data;
+        if (!fallback) fallback = data;
+      }
+    }
+    return fallback;
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * A Transform that rewrites the X11 connection-setup packet at the start of an
+ * X11 channel (client -> server direction), replacing the SSH client's
+ * placeholder `MIT-MAGIC-COOKIE-1` with the local server's real cookie — the
+ * same substitution `ssh` performs so the forwarded client authenticates to the
+ * local X server. Only the first packet is inspected; the rest passes through.
+ * If the packet isn't a recognisable cookie setup, it is forwarded unchanged.
+ * @param {Buffer} realCookie  the local cookie to inject.
+ * @returns {import('stream').Transform}
+ */
+function x11CookieRewriter(realCookie) {
+  const { Transform } = require('stream');
+  let buf = Buffer.alloc(0);
+  let done = false;
+  return new Transform({
+    transform(chunk, _enc, cb) {
+      if (done) return cb(null, chunk);
+      buf = Buffer.concat([buf, chunk]);
+      if (buf.length < 12) return cb();
+      const order = buf[0];
+      if (order !== 0x42 /* 'B' MSB */ && order !== 0x6c /* 'l' LSB */) {
+        done = true; const out = buf; buf = null; return cb(null, out);
+      }
+      const be = order === 0x42;
+      const rd = (off) => (be ? buf.readUInt16BE(off) : buf.readUInt16LE(off));
+      const nameLen = rd(6);
+      const dataLen = rd(8);
+      const pad = (n) => (4 - (n % 4)) % 4;
+      const dataOff = 12 + nameLen + pad(nameLen);
+      const end = dataOff + dataLen;
+      if (buf.length < end) return cb(); // wait for the full setup packet
+      const name = buf.toString('latin1', 12, 12 + nameLen);
+      if (name === X11_COOKIE_NAME && dataLen === realCookie.length) {
+        realCookie.copy(buf, dataOff);
+      }
+      done = true; const out = buf; buf = null; return cb(null, out);
+    },
+    flush(cb) { if (!done && buf && buf.length) this.push(buf); cb(); },
+  });
+}
+
 class SshHost {
   constructor(options = {}) {
     this._options = Object.assign({}, DEFAULT_OPTIONS, options);
@@ -134,6 +225,9 @@ class SshHost {
     // X server. Windows uses a TCP server (e.g. VcXsrv); macOS/Linux use the
     // local X11 unix-domain socket (XQuartz / native X). Requires `x11: true`.
     if (o.x11) {
+      // The local X server's real cookie; used to replace the SSH client's
+      // placeholder cookie in each forwarded X11 connection (see x11CookieRewriter).
+      const realCookie = readLocalX11Cookie();
       conn.on('x11', (info, accept, reject) => {
         const net = require('net');
         const target = resolveX11Target(o);
@@ -142,7 +236,8 @@ class SshHost {
           : net.connect(target.port, target.host);
         xsock.on('connect', () => {
           const ch = accept();
-          ch.pipe(xsock);
+          if (realCookie && realCookie.length) ch.pipe(x11CookieRewriter(realCookie)).pipe(xsock);
+          else ch.pipe(xsock);
           xsock.pipe(ch);
         });
         xsock.on('error', (e) => {
