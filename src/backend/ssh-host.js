@@ -24,11 +24,58 @@ const DEFAULT_OPTIONS = {
   cols: 80,
   rows: 24,
   x11: false,            // request X11 forwarding for the shell
-  x11Host: '127.0.0.1',  // local X server to forward to (e.g. VcXsrv)
+  // Local X server to forward incoming X11 channels to. On Windows this TCP
+  // endpoint is used (e.g. VcXsrv). On macOS/Linux the local X11 unix-domain
+  // socket (XQuartz / native X) is preferred and these are only a fallback for
+  // a remote or TCP-enabled X server. See {@link resolveX11Target}.
+  x11Host: '127.0.0.1',  // local/remote X server host for TCP forwarding
   x11Port: 6000,         // 6000 + display number
   readyTimeout: 20000,
   keepaliveInterval: 15000,
 };
+
+/** @returns {boolean} whether `p` exists on disk (false on any error). */
+function pathExists(p) {
+  try { return require('fs').existsSync(p); } catch (_) { return false; }
+}
+
+/**
+ * Map a `DISPLAY` value to a local X11 unix-domain socket path, or `null` if it
+ * names a TCP/remote display.
+ *   `:0` / `:0.0` / `unix:0`                       -> `/tmp/.X11-unix/X0`
+ *   `/private/tmp/.../org.xquartz:0` (macOS launchd) -> that literal path
+ *   `somehost:0` (real hostname)                   -> `null` (use TCP)
+ * @param {string|undefined} display
+ * @returns {string|null}
+ */
+function x11UnixSocketPath(display) {
+  if (!display) return null;
+  if (display[0] === '/') return display;            // launchd socket path (XQuartz)
+  const m = /^([^:]*):(\d+)(?:\.\d+)?$/.exec(display);
+  if (!m) return null;
+  const host = m[1];
+  if (host === '' || host === 'unix') return `/tmp/.X11-unix/X${m[2]}`;
+  return null;                                       // remote/TCP host
+}
+
+/**
+ * Decide where to forward an incoming X11 channel.
+ * - Windows: a TCP X server (e.g. VcXsrv) on `x11Host:x11Port`.
+ * - macOS / Linux: prefer the local X11 unix-domain socket (XQuartz on macOS,
+ *   the native X server on Linux) derived from `$DISPLAY`, falling back to the
+ *   well-known `/tmp/.X11-unix/X0`, then to TCP (`x11Host:x11Port`) for a remote
+ *   or TCP-enabled X server.
+ * @param {object} o  resolved session options (with x11Host / x11Port)
+ * @returns {{type:'unix',path:string}|{type:'tcp',host:string,port:number}}
+ */
+function resolveX11Target(o) {
+  if (process.platform !== 'win32') {
+    const sock = x11UnixSocketPath(process.env.DISPLAY);
+    if (sock && pathExists(sock)) return { type: 'unix', path: sock };
+    if (pathExists('/tmp/.X11-unix/X0')) return { type: 'unix', path: '/tmp/.X11-unix/X0' };
+  }
+  return { type: 'tcp', host: o.x11Host, port: o.x11Port };
+}
 
 class SshHost {
   constructor(options = {}) {
@@ -84,17 +131,26 @@ class SshHost {
     });
 
     // X11 forwarding: when the remote opens an X11 channel, pipe it to the local
-    // X server (e.g. VcXsrv on Windows). Requires `x11: true` on the session.
+    // X server. Windows uses a TCP server (e.g. VcXsrv); macOS/Linux use the
+    // local X11 unix-domain socket (XQuartz / native X). Requires `x11: true`.
     if (o.x11) {
       conn.on('x11', (info, accept, reject) => {
         const net = require('net');
-        const xsock = net.connect(o.x11Port, o.x11Host, () => {
+        const target = resolveX11Target(o);
+        const xsock = target.type === 'unix'
+          ? net.connect(target.path)
+          : net.connect(target.port, target.host);
+        xsock.on('connect', () => {
           const ch = accept();
           ch.pipe(xsock);
           xsock.pipe(ch);
         });
         xsock.on('error', (e) => {
-          this._emit('data', `\r\n*** X11 forward failed: ${e.message} — is a local X server running on ${o.x11Host}:${o.x11Port}? ***\r\n`);
+          const where = target.type === 'unix' ? target.path : `${target.host}:${target.port}`;
+          const hint = process.platform === 'darwin'
+            ? ' — is XQuartz installed and running? See https://www.xquartz.org/'
+            : ' — is a local X server running?';
+          this._emit('data', `\r\n*** X11 forward failed: ${e.message} (${where})${hint} ***\r\n`);
           try { reject(); } catch (_) {}
         });
       });
