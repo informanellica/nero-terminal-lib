@@ -45,6 +45,14 @@ for (let i = 1; i <= 12; i++) KEY_MAP['F' + i] = { code: 'F' + i, key: 'F' + i, 
 
 const MOUSE_BUTTONS = ['left', 'middle', 'right'];
 
+const MAX_FRAME_BYTES = 12 * 1024 * 1024;   // reject a screencast/screenshot frame larger than this
+
+/** Allowed initial/navigation URL schemes (also stops a url being parsed as a Chromium flag). */
+function safeUrl(url) {
+  const u = String(url || 'about:blank');
+  return /^(https?:\/\/|about:blank$|data:)/.test(u) ? u : 'about:blank';
+}
+
 function modifierBits(mods) {
   let m = 0;
   if (!mods) return m;
@@ -123,7 +131,9 @@ class CdpBackend {
         '--user-data-dir=/tmp/nero-gui-$$',        // unique per launch ($$ = remote shell PID)
         `--window-size=${this._width},${this._height}`,
         ...(this._o.extraArgs || []),
-        this._shellQuote(this._o.url || 'about:blank'),
+        // `--` terminates flag parsing so the URL can never be read as a Chromium
+        // flag (e.g. --gpu-launcher=...), and safeUrl restricts the scheme.
+        '--', this._shellQuote(safeUrl(this._o.url)),
       ];
       const cmd = `${bin} ${args.join(' ')}`;
       this._conn.exec(cmd, (err, stream) => {
@@ -180,7 +190,7 @@ class CdpBackend {
   _connectCdp(wsUrl) {
     return new Promise((resolve, reject) => {
       const WebSocket = require('ws');
-      const ws = new WebSocket(wsUrl, { perMessageDeflate: false, maxPayload: 64 * 1024 * 1024 });
+      const ws = new WebSocket(wsUrl, { perMessageDeflate: false, maxPayload: 16 * 1024 * 1024 });
       this._ws = ws;
       ws.on('open', () => resolve());
       ws.on('error', (e) => { if (!this._ready) reject(e); });
@@ -204,6 +214,8 @@ class CdpBackend {
       if (this._fallbackTimer) { clearTimeout(this._fallbackTimer); this._fallbackTimer = null; }
       const p = msg.params;
       this._screencastSession = p.sessionId;  // ack held until ackFrame() -> backpressure
+      // Guard the allocation: drop a frame whose base64 implies more than the cap.
+      if (!p.data || p.data.length * 0.75 > MAX_FRAME_BYTES) { this.ackFrame(); return; }
       const md = p.metadata || {};
       this._emit('frame', {
         data: Buffer.from(p.data, 'base64'),
@@ -244,7 +256,9 @@ class CdpBackend {
     while (this._fallbackPolling && !this._closed) {
       try {
         const r = await this._cdp('Page.captureScreenshot', { format: 'jpeg', quality: this._o.quality || 60 });
-        if (r && r.data) this._emit('frame', { data: Buffer.from(r.data, 'base64'), w: this._width, h: this._height });
+        if (r && r.data && r.data.length * 0.75 <= MAX_FRAME_BYTES) {
+          this._emit('frame', { data: Buffer.from(r.data, 'base64'), w: this._width, h: this._height });
+        }
       } catch (_) { /* ignore a single failed grab */ }
       await new Promise((r) => setTimeout(r, 500));
     }
@@ -260,7 +274,7 @@ class CdpBackend {
   }
 
   navigate(url) {
-    if (!/^(https?:\/\/|about:blank|data:)/.test(String(url || ''))) return;
+    if (!/^(https?:\/\/|about:blank$|data:)/.test(String(url || ''))) return;
     this._cdp('Page.navigate', { url }).catch(() => {});
   }
 
@@ -309,11 +323,13 @@ class CdpBackend {
     this._closed = true;
     this._fallbackPolling = false;
     if (this._fallbackTimer) { clearTimeout(this._fallbackTimer); this._fallbackTimer = null; }
+    // Reject any in-flight CDP requests so awaiters (e.g. start()) never hang.
+    for (const { reject } of this._pending.values()) { try { reject(new Error('cdp-closed')); } catch (_) {} }
+    this._pending.clear();
     try { if (this._ws) this._ws.close(); } catch (_) {}
     try { if (this._exec) this._exec.close(); } catch (_) {}
     try { if (this._tunnel) this._tunnel.close(); } catch (_) {}
     this._ws = null; this._exec = null; this._tunnel = null;
-    this._pending.clear();
   }
 
   /** Wrap a value in single quotes for a remote /bin/sh command line. */

@@ -39,6 +39,7 @@ class GuiSession {
     this._seq = 0;
     this._maxFps = Math.max(1, Math.min(60, opts.maxFps || 30));
     this._lastAck = 0;
+    this._ackTimer = null;
     this._closed = false;
     // 1 Hz stats counters
     this._frameCount = 0;
@@ -97,12 +98,23 @@ class GuiSession {
    * @param {number} _seq  echoed frame sequence (single frame is ever in flight).
    */
   ackFrame(_seq) {
-    if (this._closed || !this._backend) return;
+    // Only one frame is ever in flight (backpressure), so coalesce: if an ack is
+    // already scheduled, drop this one rather than letting timers pile up.
+    if (this._closed || !this._backend || this._ackTimer) return;
     const minInterval = 1000 / this._maxFps;
     const now = Date.now();
     const wait = Math.max(0, minInterval - (now - this._lastAck));
-    const doAck = () => { if (this._closed || !this._backend) return; this._lastAck = Date.now(); this._backend.ackFrame(); };
-    if (wait > 0) setTimeout(doAck, wait); else doAck();
+    if (wait > 0) {
+      this._lastAck = now + wait;   // reserve the slot so a racing ack can't bypass the throttle
+      this._ackTimer = setTimeout(() => {
+        this._ackTimer = null;
+        if (this._closed || !this._backend) return;
+        this._backend.ackFrame();
+      }, wait);
+    } else {
+      this._lastAck = now;
+      this._backend.ackFrame();
+    }
   }
 
   input(msg) { if (this._backend) this._backend.input(msg); }
@@ -113,6 +125,7 @@ class GuiSession {
     if (this._closed) return;
     this._closed = true;
     if (this._statsTimer) { clearInterval(this._statsTimer); this._statsTimer = null; }
+    if (this._ackTimer) { clearTimeout(this._ackTimer); this._ackTimer = null; }
     if (this._backend) { try { this._backend.close(); } catch (_) {} this._backend = null; }
     this._emit('state', { state: 'closed' });
   }

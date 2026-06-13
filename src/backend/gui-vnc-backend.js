@@ -7,8 +7,11 @@
  * local TCP listener at all — and bridges frames/input for {@link GuiSession}.
  * Any X11 application can then be launched onto the virtual display.
  *
- * Like the CDP backend, nothing is installed remotely: stock Xvfb / x11vnc /
- * openbox are exec'd (user-installed packages; see the preflight).
+ * The display number is claimed atomically on the remote (an mkdir lock + a
+ * check that the X socket is free), so concurrent sessions never collide; the
+ * chosen display/port and the Xvfb PID are reported back over the launch
+ * channel and used for PID/port-scoped cleanup. Like the CDP backend, nothing
+ * is installed remotely — stock Xvfb / x11vnc / openbox are exec'd.
  *
  * Event surface:
  *   on('frame', { format:'rgba-rects', rects, w, h })
@@ -25,9 +28,11 @@ const KEYSYMS = {
   Insert: 0xff63, Delete: 0xffff, Home: 0xff50, End: 0xff57,
   PageUp: 0xff55, PageDown: 0xff56,
   ArrowLeft: 0xff51, ArrowUp: 0xff52, ArrowRight: 0xff53, ArrowDown: 0xff54,
-  Shift: 0xffe1, Control: 0xffe3, Alt: 0xffe9, Meta: 0xffeb,
 };
 for (let i = 1; i <= 12; i++) KEYSYMS['F' + i] = 0xffbe + (i - 1);
+
+/** Modifier name -> X11 keysym (left variants), for syncing modifier state. */
+const MOD_KEYSYM = { ctrl: 0xffe3, shift: 0xffe1, alt: 0xffe9, meta: 0xffeb };
 
 /** Map a DOM `key` value to an X11 keysym, or null for keys we do not forward. */
 function toKeysym(key) {
@@ -56,9 +61,10 @@ class VncBackend {
     this._rfb = null;
     this._closed = false;
     this._mask = 0;       // current pointer button mask
-    // Randomised per session to avoid collisions with other displays/servers.
-    this._display = 50 + Math.floor(Math.random() * 50);
-    this._port = 15900 + Math.floor(Math.random() * 100);
+    this._display = null; // chosen on the remote
+    this._port = null;
+    this._xvfbPid = null;
+    this._mods = { ctrl: false, shift: false, alt: false, meta: false };
   }
 
   on(event, cb) { (this._listeners[event] || (this._listeners[event] = [])).push(cb); return this; }
@@ -67,8 +73,8 @@ class VncBackend {
   async start() {
     this._emit('state', { state: 'starting' });
     await this._preflight();
-    this._launch();
-    const stream = await this._connectRfb();      // retries while x11vnc starts up
+    await this._launch();                          // claims display/port on the remote
+    const stream = await this._connectRfb();       // retries while x11vnc starts up
     this._rfb = new RfbClient({ stream, encodings: mapEncodings(this._o.encodings) });
     this._rfb.on('close', () => { if (!this._closed) { this._emit('state', { state: 'closed' }); this.close(); } });
     this._rfb.on('rects', ({ rects }) => {
@@ -91,19 +97,48 @@ class VncBackend {
     });
   }
 
-  /** Start Xvfb (+ openbox if present) and a loopback-only x11vnc, all tied to one exec. */
+  /**
+   * Atomically claim a free display (mkdir lock + free X socket), start Xvfb
+   * (+ openbox) and a loopback-only x11vnc on port 5900+display, all tied to one
+   * exec channel. Resolves once the chosen display/port are reported back.
+   */
   _launch() {
-    const d = this._display, w = this._o.width, h = this._o.height;
-    const cmd =
-      `D=:${d}; Xvfb $D -screen 0 ${w}x${h}x24 -nolisten tcp >/dev/null 2>&1 & XP=$!; ` +
-      `sleep 0.7; command -v openbox >/dev/null && DISPLAY=$D openbox >/dev/null 2>&1 & ` +
-      `x11vnc -display :${d} -rfbport ${this._port} -localhost -nopw -shared -forever -quiet >/dev/null 2>&1; kill $XP 2>/dev/null`;
-    this._conn.exec(cmd, (err, stream) => {
-      if (err) { this._emit('state', { state: 'error', message: err.message }); return; }
-      this._launchStream = stream;
-      stream.on('data', () => {});
-      stream.stderr.on('data', () => {});
-      stream.on('close', () => { if (!this._closed) { this._emit('state', { state: 'closed' }); this.close(); } });
+    const w = this._o.width, h = this._o.height;
+    // POSIX sh: claim a display 50..99 whose X socket is free and whose lockdir we can create.
+    const script =
+      'D=50; while [ $D -le 99 ]; do ' +
+      'if [ ! -e /tmp/.X11-unix/X$D ] && mkdir /tmp/nero-gui-$D 2>/dev/null; then break; fi; D=$((D+1)); done; ' +
+      'if [ $D -gt 99 ]; then echo NERO_GUI_ERR=nodisplay; exit 1; fi; ' +
+      'P=$((5900+D)); ' +
+      'Xvfb :$D -screen 0 ' + w + 'x' + h + 'x24 -nolisten tcp >/dev/null 2>&1 & XP=$!; ' +
+      'sleep 0.7; command -v openbox >/dev/null && DISPLAY=:$D openbox >/dev/null 2>&1 & ' +
+      'echo "NERO_GUI D=$D P=$P XP=$XP"; ' +
+      'x11vnc -display :$D -rfbport $P -localhost -nopw -shared -forever -quiet >/dev/null 2>&1; ' +
+      'rmdir /tmp/nero-gui-$D 2>/dev/null; kill $XP 2>/dev/null';
+    return new Promise((resolve, reject) => {
+      this._conn.exec(script, (err, stream) => {
+        if (err) { reject(err); return; }
+        this._launchStream = stream;
+        let buf = '';
+        let resolved = false;
+        stream.on('data', (d) => {
+          buf += d.toString('utf8');
+          const m = buf.match(/NERO_GUI D=(\d+) P=(\d+) XP=(\d+)/);
+          if (m && !resolved) {
+            resolved = true;
+            this._display = Number(m[1]); this._port = Number(m[2]); this._xvfbPid = Number(m[3]);
+            resolve();
+          } else if (/NERO_GUI_ERR=/.test(buf) && !resolved) {
+            resolved = true; reject(new Error('x11-no-display'));
+          }
+        });
+        stream.stderr.on('data', () => {});
+        stream.on('close', () => {
+          if (!resolved) { resolved = true; reject(new Error('x11-launch-failed')); }
+          else if (!this._closed) { this._emit('state', { state: 'closed' }); this.close(); }
+        });
+        setTimeout(() => { if (!resolved) { resolved = true; reject(new Error('x11-launch-timeout')); } }, 12000);
+      });
     });
   }
 
@@ -136,6 +171,15 @@ class VncBackend {
   /** Renderer painted the last update — ask the server for the next delta. */
   ackFrame() { if (this._rfb) this._rfb.requestUpdate(true); }
 
+  /** Press/release modifier keysyms so they match `mods` (so Ctrl+C, capitals, etc. work). */
+  _syncMods(mods) {
+    const want = { ctrl: false, shift: false, alt: false, meta: false };
+    for (const m of mods || []) if (m in want) want[m] = true;
+    for (const m of Object.keys(want)) {
+      if (want[m] !== this._mods[m]) { this._rfb.keyEvent(MOD_KEYSYM[m], want[m]); this._mods[m] = want[m]; }
+    }
+  }
+
   input(msg) {
     if (!this._rfb || !msg) return;
     if (msg.type === 'pointer') {
@@ -148,6 +192,9 @@ class VncBackend {
       this._rfb.pointerEvent(this._mask | bit, msg.x, msg.y);
       this._rfb.pointerEvent(this._mask, msg.x, msg.y);
     } else if (msg.type === 'key') {
+      this._syncMods(msg.modifiers);
+      // Standalone modifier keys are driven by _syncMods; don't double-send them.
+      if (['Shift', 'Control', 'Alt', 'Meta'].includes(msg.key)) return;
       const ks = toKeysym(msg.key);
       if (ks !== null) this._rfb.keyEvent(ks, msg.action === 'down');
     } else if (msg.type === 'text') {
@@ -167,13 +214,17 @@ class VncBackend {
     this._closed = true;
     try { if (this._rfb) this._rfb.close(); } catch (_) {}
     try { if (this._launchStream) this._launchStream.close(); } catch (_) {}
-    // Belt and braces: the exec close normally HUPs the session, but make sure
-    // this session's Xvfb/x11vnc (keyed by our random display) are gone.
-    try {
-      this._conn.exec(`pkill -f 'x11vnc -display :${this._display} ' 2>/dev/null; pkill -f 'Xvfb :${this._display} ' 2>/dev/null; true`, (e, s) => {
-        if (s) { s.on('data', () => {}); s.stderr.on('data', () => {}); }
-      });
-    } catch (_) {}
+    // Closing the channel normally HUPs the launch shell (which then rmdir's the
+    // lock and kills Xvfb). Belt-and-braces PID/port-scoped kill in case it does
+    // not — keyed by the Xvfb PID and the unique rfbport, never by display alone.
+    if (this._display != null && this._port != null) {
+      try {
+        const k = (this._xvfbPid ? `kill ${this._xvfbPid} 2>/dev/null; ` : '') +
+          `pkill -f 'x11vnc -display :${this._display} -rfbport ${this._port} ' 2>/dev/null; ` +
+          `rmdir /tmp/nero-gui-${this._display} 2>/dev/null; true`;
+        this._conn.exec(k, (e, s) => { if (s) { s.on('data', () => {}); s.stderr.on('data', () => {}); } });
+      } catch (_) {}
+    }
     this._rfb = null; this._launchStream = null;
   }
 }

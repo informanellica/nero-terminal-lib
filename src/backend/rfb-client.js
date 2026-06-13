@@ -8,6 +8,12 @@
  * RGBA buffers ready for `putImageData`. Implemented from the RFC — no code
  * from existing VNC clients (kept MPL/GPL-free on purpose).
  *
+ * Hardened against a malformed/hostile server reachable on the forwarded port:
+ * every server-controlled length and rectangle is bounded before allocation,
+ * the ZRLE inflate output is capped (decompression-bomb guard), and a watchdog
+ * fails the session if a framebuffer update stalls mid-decode (e.g. truncated
+ * ZRLE) instead of hanging forever.
+ *
  * Event surface (same on/_emit pattern as the other backends):
  *   on('rects', { rects: [{x, y, w, h, data: Buffer(RGBA)}] })  one FramebufferUpdate
  *   on('cut', text)      ServerCutText (latin-1)
@@ -21,15 +27,31 @@ const zlib = require('zlib');
 const ENCODING_RAW = 0;
 const ENCODING_ZRLE = 16;
 
-/** Await-able exact-byte-count reader over a push stream. */
+// Hard caps against server-driven memory blow-ups.
+const MAX_BUFFER = 96 * 1024 * 1024;   // transport / inflate-output backlog
+const MAX_ZRLE_BLOCK = 32 * 1024 * 1024; // one rect's compressed ZRLE payload
+const MAX_NAME = 4096;                  // desktop name
+const MAX_CUTTEXT = 1 * 1024 * 1024;    // ServerCutText / failure reason
+const DECODE_WATCHDOG_MS = 20000;       // a single FramebufferUpdate must finish within this
+
+/** Await-able exact-byte-count reader over a push stream, with an optional cap. */
 class ByteReader {
   constructor() {
     this._buf = Buffer.alloc(0);
     this._waiters = [];
     this._ended = false;
     this._err = null;
+    this._max = 0;     // 0 = unbounded
   }
-  feed(d) { this._buf = Buffer.concat([this._buf, d]); this._pump(); }
+  setMax(n) { this._max = n; }
+  feed(d) {
+    this._buf = Buffer.concat([this._buf, d]);
+    if (this._max && this._buf.length > this._max && !this._ended) {
+      this.end(new Error('rfb-buffer-overflow'));
+      return;
+    }
+    this._pump();
+  }
   end(err) { this._ended = true; this._err = err || null; this._pump(); }
   /** @param {number} n @returns {Promise<Buffer>} exactly n bytes. */
   read(n) { return new Promise((res, rej) => { this._waiters.push({ n, res, rej }); this._pump(); }); }
@@ -60,13 +82,16 @@ class RfbClient {
     this._encodings = encodings && encodings.length ? encodings : [ENCODING_ZRLE, ENCODING_RAW];
     this._listeners = { rects: [], cut: [], close: [] };
     this._r = new ByteReader();
+    this._r.setMax(MAX_BUFFER);
     this._closed = false;
+    this._watch = null;
     this.width = 0;
     this.height = 0;
     this.name = '';
     // ZRLE uses ONE zlib stream for the whole connection.
     this._inflate = zlib.createInflate();
     this._zr = new ByteReader();
+    this._zr.setMax(MAX_BUFFER);
     this._inflate.on('data', (d) => this._zr.feed(d));
     this._inflate.on('error', (e) => this._fail(e));
 
@@ -92,7 +117,7 @@ class RfbClient {
     // Security: expect type None(1) to be offered (x11vnc -nopw over the SSH tunnel).
     const nTypes = (await this._r.read(1))[0];
     if (nTypes === 0) {
-      const len = (await this._r.read(4)).readUInt32BE(0);
+      const len = Math.min((await this._r.read(4)).readUInt32BE(0), MAX_CUTTEXT);
       const reason = (await this._r.read(len)).toString('latin1');
       throw new Error('rfb-refused: ' + reason);
     }
@@ -101,7 +126,7 @@ class RfbClient {
     this._stream.write(Buffer.from([1]));
     const secResult = (await this._r.read(4)).readUInt32BE(0);
     if (secResult !== 0) {
-      const len = (await this._r.read(4)).readUInt32BE(0);
+      const len = Math.min((await this._r.read(4)).readUInt32BE(0), MAX_CUTTEXT);
       const reason = (await this._r.read(len)).toString('latin1');
       throw new Error('rfb-auth-failed: ' + reason);
     }
@@ -111,8 +136,13 @@ class RfbClient {
     const si = await this._r.read(24);
     this.width = si.readUInt16BE(0);
     this.height = si.readUInt16BE(2);
-    const nameLen = si.readUInt32BE(20);
+    if (!this.width || !this.height || this.width > 8192 || this.height > 8192) {
+      throw new Error('rfb-bad-framebuffer-size');
+    }
+    const nameLen = Math.min(si.readUInt32BE(20), MAX_NAME);
     this.name = (await this._r.read(nameLen)).toString('latin1');
+    // Now that the framebuffer size is known, a single Raw rect is at most this big.
+    this._r.setMax(Math.max(MAX_ZRLE_BLOCK, this.width * this.height * 4 + 65536));
 
     this._setPixelFormat();
     this._setEncodings();
@@ -189,6 +219,7 @@ class RfbClient {
   close() {
     if (this._closed) return;
     this._closed = true;
+    if (this._watch) { clearTimeout(this._watch); this._watch = null; }
     try { this._stream.end(); } catch (_) {}
     try { this._inflate.destroy(); } catch (_) {}
     this._r.end(); this._zr.end();
@@ -213,7 +244,7 @@ class RfbClient {
       } else if (t === 2) { /* Bell — no payload */ }
       else if (t === 3) {                        // ServerCutText
         const h = await this._r.read(7);
-        const len = h.readUInt32BE(3);
+        const len = Math.min(h.readUInt32BE(3), MAX_CUTTEXT);
         this._emit('cut', (await this._r.read(len)).toString('latin1'));
       } else throw new Error('rfb-unknown-message: ' + t);
     }
@@ -222,19 +253,33 @@ class RfbClient {
   async _framebufferUpdate() {
     const h = await this._r.read(3);
     const n = h.readUInt16BE(1);
-    const rects = [];
-    for (let i = 0; i < n; i++) {
-      const rh = await this._r.read(12);
-      const x = rh.readUInt16BE(0), y = rh.readUInt16BE(2);
-      const w = rh.readUInt16BE(4), hh = rh.readUInt16BE(6);
-      const enc = rh.readInt32BE(8);
-      const rgba = Buffer.alloc(w * hh * 4);
-      if (enc === ENCODING_RAW) await this._rawRect(w, hh, rgba);
-      else if (enc === ENCODING_ZRLE) await this._zrleRect(w, hh, rgba);
-      else throw new Error('rfb-unexpected-encoding: ' + enc);
-      rects.push({ x, y, w, h: hh, data: rgba });
+    // Watchdog: a started update must finish promptly; a truncated/garbage ZRLE
+    // block would otherwise stall the read loop forever with no error.
+    this._watch = setTimeout(() => this._fail(new Error('rfb-decode-timeout')), DECODE_WATCHDOG_MS);
+    try {
+      const rects = [];
+      for (let i = 0; i < n; i++) {
+        const rh = await this._r.read(12);
+        const x = rh.readUInt16BE(0), y = rh.readUInt16BE(2);
+        const w = rh.readUInt16BE(4), hh = rh.readUInt16BE(6);
+        const enc = rh.readInt32BE(8);
+        // Validate against the negotiated framebuffer BEFORE allocating.
+        if (w <= 0 || hh <= 0 || x + w > this.width || y + hh > this.height) {
+          throw new Error('rfb-rect-oob');
+        }
+        const rgba = Buffer.alloc(w * hh * 4);
+        if (enc === ENCODING_RAW) await this._rawRect(w, hh, rgba);
+        else if (enc === ENCODING_ZRLE) await this._zrleRect(w, hh, rgba);
+        else throw new Error('rfb-unexpected-encoding: ' + enc);
+        rects.push({ x, y, w, h: hh, data: rgba });
+      }
+      if (rects.length) this._emit('rects', { rects });
+      // An empty update (n=0, server has no changes) carries nothing for the
+      // renderer to ack, so re-arm the request here to keep the stream pumping.
+      else this.requestUpdate(true);
+    } finally {
+      if (this._watch) { clearTimeout(this._watch); this._watch = null; }
     }
-    if (rects.length) this._emit('rects', { rects });
   }
 
   /** Raw: w*h 32-bit little-endian BGRX pixels. */
@@ -251,6 +296,7 @@ class RfbClient {
   /** ZRLE: zlib-compressed 64x64 tiles; CPIXEL = 3 bytes (B,G,R) for our format. */
   async _zrleRect(w, h, rgba) {
     const len = (await this._r.read(4)).readUInt32BE(0);
+    if (len > MAX_ZRLE_BLOCK) throw new Error('rfb-zrle-block-too-large');
     this._inflate.write(await this._r.read(len));
     for (let ty = 0; ty < h; ty += 64) {
       const th = Math.min(64, h - ty);
@@ -287,7 +333,7 @@ class RfbClient {
           const bitPos = col * bits;
           const byte = d[row * rowBytes + (bitPos >> 3)];
           const shift = 8 - bits - (bitPos & 7);
-          const idx = (byte >> shift) & mask;
+          const idx = Math.min((byte >> shift) & mask, sub - 1);   // clamp to palette
           put(row * tw + col, pal[idx * 3], pal[idx * 3 + 1], pal[idx * 3 + 2]);
         }
       }
@@ -303,10 +349,12 @@ class RfbClient {
       const pal = await zr.read(psize * 3);
       let i = 0;
       while (i < total) {
-        const b = (await zr.read(1))[0];
-        if (b < 128) { put(i++, pal[b * 3], pal[b * 3 + 1], pal[b * 3 + 2]); }
-        else {
-          const p = (b - 128) * 3;
+        const ctrl = (await zr.read(1))[0];
+        if (ctrl < 128) {                               // single pixel, palette index = ctrl
+          const p = Math.min(ctrl, psize - 1) * 3;
+          put(i++, pal[p], pal[p + 1], pal[p + 2]);
+        } else {                                        // run of palette index = ctrl - 128
+          const p = Math.min(ctrl - 128, psize - 1) * 3;
           const run = await readRun(zr);
           for (let k = 0; k < run && i < total; k++, i++) put(i, pal[p], pal[p + 1], pal[p + 2]);
         }
