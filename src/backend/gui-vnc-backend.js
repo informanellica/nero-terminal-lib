@@ -94,6 +94,21 @@ class VncBackend {
   requestFull() { if (this._rfb) this._rfb.requestUpdate(false); }
 
   /**
+   * Gracefully close a remote top-level window (so the app exits and its shell
+   * command finishes) — used when the user closes its popup. WM_DELETE via
+   * xdotool; falls back to killing the owning client if it lingers.
+   * @param {string|number} id  the X window id from the tracker.
+   */
+  closeWindow(id) {
+    if (this._closed || !/^\d+$/.test(String(id))) return;
+    const d = this._display;
+    this._conn.exec(
+      `export DISPLAY=:${d}; xdotool windowclose ${id} 2>/dev/null; ` +
+      `( sleep 1; xdotool getwindowname ${id} >/dev/null 2>&1 && xdotool windowkill ${id} 2>/dev/null ) & true`,
+      (e, s) => { if (s) { s.on('data', () => {}); s.stderr.on('data', () => {}); } });
+  }
+
+  /**
    * Watch top-level windows on the virtual display and emit 'windows' events
    * (for seamless per-window popups). Uses xdotool; the script is base64-piped
    * to sidestep nested-quote issues over the exec channel.

@@ -124,6 +124,8 @@ class GuiSession {
   navigate(url) { if (this._backend) this._backend.navigate(url); }
   /** Request a full framebuffer repaint (seamless: when a new window popup opens). */
   requestFull() { if (this._backend && this._backend.requestFull) this._backend.requestFull(); }
+  /** Close a remote window by id (seamless: when the user closes its popup). */
+  closeWindow(id) { if (this._backend && this._backend.closeWindow) this._backend.closeWindow(id); }
   /** @returns {'chromium'|'vnc'} */
   get backendKind() { return (this._opts.backend) || 'chromium'; }
 
