@@ -34,7 +34,7 @@ class GuiSession {
    */
   constructor(opts = {}) {
     this._opts = opts;
-    this._listeners = { frame: [], state: [], stats: [] };
+    this._listeners = { frame: [], state: [], stats: [], windows: [] };
     this._backend = null;
     this._seq = 0;
     this._maxFps = Math.max(1, Math.min(60, opts.maxFps || 30));
@@ -62,6 +62,7 @@ class GuiSession {
       extraArgs: o.extraArgs,
       command: o.command,
       encodings: o.encodings,
+      seamless: o.seamless,
     };
     const kind = o.backend || 'chromium';
     if (kind === 'chromium') this._backend = new CdpBackend(backendOpts);
@@ -69,6 +70,7 @@ class GuiSession {
     else throw new Error('unsupported-backend');
     this._backend.on('state', (s) => this._emit('state', s));
     this._backend.on('frame', (f) => this._onBackendFrame(f));
+    if (this._backend.on) this._backend.on('windows', (w) => this._emit('windows', w));
     try {
       await this._backend.start();
     } catch (e) {
@@ -120,6 +122,10 @@ class GuiSession {
   input(msg) { if (this._backend) this._backend.input(msg); }
   resize(width, height, dpr) { if (this._backend) this._backend.resize(width, height, dpr); }
   navigate(url) { if (this._backend) this._backend.navigate(url); }
+  /** Request a full framebuffer repaint (seamless: when a new window popup opens). */
+  requestFull() { if (this._backend && this._backend.requestFull) this._backend.requestFull(); }
+  /** @returns {'chromium'|'vnc'} */
+  get backendKind() { return (this._opts.backend) || 'chromium'; }
 
   close() {
     if (this._closed) return;

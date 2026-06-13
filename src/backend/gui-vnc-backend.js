@@ -56,8 +56,10 @@ class VncBackend {
   constructor(opts) {
     this._o = opts;
     this._conn = opts.conn;
-    this._listeners = { frame: [], state: [] };
+    this._listeners = { frame: [], state: [], windows: [] };
+    this._seamless = !!opts.seamless;
     this._launchStream = null;
+    this._trackStream = null;
     this._rfb = null;
     this._closed = false;
     this._mask = 0;       // current pointer button mask
@@ -82,9 +84,63 @@ class VncBackend {
     });
     await this._rfb.start();
     if (this._o.command) this._launchApp(this._o.command);
+    if (this._seamless) this._startTracker();
     // Report the chosen display so callers can point a shell's DISPLAY at it
     // (transparent "internal X11 forwarding": any X app the user runs appears here).
     this._emit('state', { state: 'running', display: this._display });
+  }
+
+  /** Ask the server for a full framebuffer repaint (e.g. when a new popup opens). */
+  requestFull() { if (this._rfb) this._rfb.requestUpdate(false); }
+
+  /**
+   * Watch top-level windows on the virtual display and emit 'windows' events
+   * (for seamless per-window popups). Uses xdotool; the script is base64-piped
+   * to sidestep nested-quote issues over the exec channel.
+   */
+  _startTracker() {
+    const d = this._display;
+    const script = [
+      `export DISPLAY=:${d}`,
+      'while :; do',
+      // --name "." matches windows with a (non-empty) WM_NAME: the actual client
+      // window, one per app — not the openbox frame or unnamed decoration windows.
+      '  for id in $(xdotool search --onlyvisible --maxdepth 3 --name "." 2>/dev/null); do',
+      '    g=$(xdotool getwindowgeometry --shell "$id" 2>/dev/null) || continue',
+      '    eval "$g"',
+      '    nm=$(xdotool getwindowname "$id" 2>/dev/null | tr "\\n\\t" "  ")',
+      '    echo "W $WINDOW $X $Y $WIDTH $HEIGHT $nm"',
+      '  done',
+      '  echo "==="',
+      '  sleep 0.5',
+      'done',
+    ].join('\n');
+    const b64 = Buffer.from(script, 'utf8').toString('base64');
+    this._conn.exec(`echo ${b64} | base64 -d | sh`, (err, stream) => {
+      if (err || !stream) return;
+      this._trackStream = stream;
+      let buf = '';
+      let batch = [];
+      stream.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let nl;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
+          if (line === '===') { this._emit('windows', batch); batch = []; continue; }
+          const m = /^W (\w+) (-?\d+) (-?\d+) (\d+) (\d+) ?(.*)$/.exec(line);
+          if (m) {
+            const w = Number(m[4]); const h = Number(m[5]);
+            const x = Number(m[2]); const y = Number(m[3]);
+            // Skip the root/desktop-sized window and degenerate sizes.
+            if (w > 8 && h > 8 && !(x === 0 && y === 0 && w >= this._o.width && h >= this._o.height)) {
+              batch.push({ id: m[1], x, y, w, h, title: (m[6] || '').trim() || 'X11' });
+            }
+          }
+        }
+      });
+      stream.stderr.on('data', () => {});
+      stream.on('close', () => {});
+    });
   }
 
   _preflight() {
@@ -113,7 +169,12 @@ class VncBackend {
       'if [ $D -gt 99 ]; then echo NERO_GUI_ERR=nodisplay; exit 1; fi; ' +
       'P=$((5900+D)); ' +
       'Xvfb :$D -screen 0 ' + w + 'x' + h + 'x24 -nolisten tcp >/dev/null 2>&1 & XP=$!; ' +
-      'sleep 0.7; command -v openbox >/dev/null && DISPLAY=:$D openbox >/dev/null 2>&1 & ' +
+      'sleep 0.7; ' +
+      // Run openbox WITHOUT decorations so each window crops cleanly (placement
+      // still works); harmless for the whole-desktop view too.
+      'mkdir -p $HOME/.config/openbox 2>/dev/null; ' +
+      'printf \'%s\' \'<?xml version="1.0"?><openbox_config xmlns="http://openbox.org/3.4/rc"><applications><application class="*"><decor>no</decor></application></applications></openbox_config>\' > $HOME/.config/openbox/rc.xml 2>/dev/null; ' +
+      'command -v openbox >/dev/null && DISPLAY=:$D openbox >/dev/null 2>&1 & ' +
       'echo "NERO_GUI D=$D P=$P XP=$XP"; ' +
       'x11vnc -display :$D -rfbport $P -localhost -nopw -shared -forever -quiet >/dev/null 2>&1; ' +
       'rmdir /tmp/nero-gui-$D 2>/dev/null; kill $XP 2>/dev/null';
@@ -215,6 +276,7 @@ class VncBackend {
     if (this._closed) return;
     this._closed = true;
     try { if (this._rfb) this._rfb.close(); } catch (_) {}
+    try { if (this._trackStream) this._trackStream.close(); } catch (_) {}
     try { if (this._launchStream) this._launchStream.close(); } catch (_) {}
     // Closing the channel normally HUPs the launch shell (which then rmdir's the
     // lock and kills Xvfb). Belt-and-braces PID/port-scoped kill in case it does
@@ -227,7 +289,7 @@ class VncBackend {
         this._conn.exec(k, (e, s) => { if (s) { s.on('data', () => {}); s.stderr.on('data', () => {}); } });
       } catch (_) {}
     }
-    this._rfb = null; this._launchStream = null;
+    this._rfb = null; this._launchStream = null; this._trackStream = null;
   }
 }
 
