@@ -15,6 +15,7 @@
  */
 
 const { CdpBackend } = require('./gui-cdp-backend');
+const { VncBackend } = require('./gui-vnc-backend');
 
 const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 
@@ -22,12 +23,14 @@ class GuiSession {
   /**
    * @param {object} opts
    * @param {import('ssh2').Client} opts.connection  ready ssh2 connection (from SshHost.connection).
-   * @param {'chromium'} [opts.backend='chromium']
+   * @param {'chromium'|'vnc'} [opts.backend='chromium']
    * @param {number} [opts.width=1280] @param {number} [opts.height=720]
-   * @param {number} [opts.quality=60]
+   * @param {number} [opts.quality=60]  chromium: JPEG quality.
    * @param {number} [opts.maxFps=30]
-   * @param {string} [opts.url='about:blank']
-   * @param {string[]} [opts.extraArgs]
+   * @param {string} [opts.url='about:blank']  chromium: initial URL.
+   * @param {string[]} [opts.extraArgs]  chromium: extra browser flags.
+   * @param {string} [opts.command]  vnc: X11 app to launch onto the virtual display.
+   * @param {Array<string|number>} [opts.encodings]  vnc: RFB encoding preference (test hook).
    */
   constructor(opts = {}) {
     this._opts = opts;
@@ -56,9 +59,13 @@ class GuiSession {
       quality: o.quality || 60,
       url: o.url || 'about:blank',
       extraArgs: o.extraArgs,
+      command: o.command,
+      encodings: o.encodings,
     };
-    if ((o.backend || 'chromium') !== 'chromium') throw new Error('unsupported-backend');
-    this._backend = new CdpBackend(backendOpts);
+    const kind = o.backend || 'chromium';
+    if (kind === 'chromium') this._backend = new CdpBackend(backendOpts);
+    else if (kind === 'vnc') this._backend = new VncBackend(backendOpts);
+    else throw new Error('unsupported-backend');
     this._backend.on('state', (s) => this._emit('state', s));
     this._backend.on('frame', (f) => this._onBackendFrame(f));
     try {
@@ -74,12 +81,14 @@ class GuiSession {
   }
 
   _onBackendFrame(f) {
-    if (this._closed || !f || !f.data) return;
-    if (f.data.length > MAX_FRAME_BYTES) return;   // guard against decompression bombs
+    if (this._closed || !f) return;
+    const size = f.data ? f.data.length
+      : Array.isArray(f.rects) ? f.rects.reduce((s, r) => s + (r.data ? r.data.length : 0), 0) : 0;
+    if (!size || size > MAX_FRAME_BYTES) return;   // guard against decompression bombs
     this._frameCount++;
-    this._byteCount += f.data.length;
+    this._byteCount += size;
     const seq = ++this._seq;
-    this._emit('frame', { seq, data: f.data, w: f.w, h: f.h, format: 'jpeg' });
+    this._emit('frame', { seq, format: f.format || 'jpeg', data: f.data, rects: f.rects, w: f.w, h: f.h });
   }
 
   /**
