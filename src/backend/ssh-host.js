@@ -180,7 +180,11 @@ class SshHost {
     this._lineResolve = null;   // active in-terminal line prompt
     this._lineBuf = '';
     this._lineEcho = true;
+    this._ready = false;
   }
+
+  /** @returns {boolean} whether the ssh2 connection has authenticated (the `ready` event fired). */
+  get ready() { return this._ready; }
 
   start() {
     if (this._conn || this._disposed) return this;
@@ -212,6 +216,7 @@ class SshHost {
     conn.on('ready', () => {
       // Signal that the ssh2 connection is authenticated and usable — e.g. for
       // GuiSession to open exec/forwarded channels on it (see `connection`).
+      this._ready = true;
       this._emit('ready');
       const shellOpts = { term: o.term, cols: o.cols, rows: o.rows };
       if (o.x11) shellOpts.x11 = { single: false, screen: 0 };

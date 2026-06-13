@@ -82,7 +82,9 @@ class VncBackend {
     });
     await this._rfb.start();
     if (this._o.command) this._launchApp(this._o.command);
-    this._emit('state', { state: 'running' });
+    // Report the chosen display so callers can point a shell's DISPLAY at it
+    // (transparent "internal X11 forwarding": any X app the user runs appears here).
+    this._emit('state', { state: 'running', display: this._display });
   }
 
   _preflight() {
