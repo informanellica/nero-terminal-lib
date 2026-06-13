@@ -30,6 +30,7 @@ const DEFAULT_OPTIONS = {
   // a remote or TCP-enabled X server. See {@link resolveX11Target}.
   x11Host: '127.0.0.1',  // local/remote X server host for TCP forwarding
   x11Port: 6000,         // 6000 + display number
+  deferShell: false,     // don't open the shell on ready; wait for startShell() (internal-X11)
   readyTimeout: 20000,
   keepaliveInterval: 15000,
 };
@@ -181,6 +182,40 @@ class SshHost {
     this._lineBuf = '';
     this._lineEcho = true;
     this._ready = false;
+    this._shellStarted = false;
+    this._deferTimer = null;
+  }
+
+  /**
+   * Open the interactive shell, optionally with extra environment preset WITHOUT
+   * relying on the server's AcceptEnv (it execs a login shell behind a small env
+   * prefix). Idempotent. Used by internal-X11 mode to set DISPLAY=:N at shell
+   * start instead of typing `export` into the terminal.
+   * @param {Object<string,string>} [extraEnv]
+   */
+  startShell(extraEnv) {
+    if (this._shellStarted || this._disposed || !this._conn) return;
+    this._shellStarted = true;
+    if (this._deferTimer) { clearTimeout(this._deferTimer); this._deferTimer = null; }
+    const o = this._options;
+    const conn = this._conn;
+    const shellOpts = { term: o.term, cols: o.cols, rows: o.rows };
+    if (o.x11) shellOpts.x11 = { single: false, screen: 0 };
+    const cb = (err, stream) => {
+      if (err) { this._fail(err); return; }
+      this._stream = stream;
+      stream.on('data', (d) => this._emit('data', d.toString('utf8')));
+      if (stream.stderr) stream.stderr.on('data', (d) => this._emit('data', d.toString('utf8')));
+      stream.on('close', () => this._end(0));
+    };
+    const env = extraEnv && Object.keys(extraEnv).length ? extraEnv : null;
+    if (env) {
+      const prefix = Object.keys(env).map((k) => `${k}='${String(env[k]).replace(/'/g, "'\\''")}'`).join(' ');
+      // exec a login shell with the env prefixed on its command line.
+      conn.exec(`${prefix} exec \${SHELL:-/bin/sh} -l`, { pty: shellOpts }, cb);
+    } else {
+      conn.shell(shellOpts, cb);
+    }
   }
 
   /** @returns {boolean} whether the ssh2 connection has authenticated (the `ready` event fired). */
@@ -218,15 +253,15 @@ class SshHost {
       // GuiSession to open exec/forwarded channels on it (see `connection`).
       this._ready = true;
       this._emit('ready');
-      const shellOpts = { term: o.term, cols: o.cols, rows: o.rows };
-      if (o.x11) shellOpts.x11 = { single: false, screen: 0 };
-      conn.shell(shellOpts, (err, stream) => {
-        if (err) { this._fail(err); return; }
-        this._stream = stream;
-        stream.on('data', (d) => this._emit('data', d.toString('utf8')));
-        if (stream.stderr) stream.stderr.on('data', (d) => this._emit('data', d.toString('utf8')));
-        stream.on('close', () => this._end(0));
-      });
+      if (o.deferShell) {
+        // Internal-X11 mode: the caller will call startShell({ DISPLAY }) once the
+        // virtual display is up, so the shell starts WITH DISPLAY preset (nothing
+        // is typed into the terminal). Safety net: open a normal shell anyway if
+        // that never happens (e.g. the display fails to start).
+        this._deferTimer = setTimeout(() => this.startShell(), 20000);
+      } else {
+        this.startShell();
+      }
     });
 
     // X11 forwarding: when the remote opens an X11 channel, pipe it to the local
@@ -362,6 +397,7 @@ class SshHost {
   dispose() {
     if (this._disposed) return;
     this._disposed = true;
+    if (this._deferTimer) { clearTimeout(this._deferTimer); this._deferTimer = null; }
     if (this._lineResolve) { const r = this._lineResolve; this._lineResolve = null; r(''); }
     try { if (this._stream) this._stream.end(); } catch (_) {}
     try { if (this._conn) this._conn.end(); } catch (_) {}
