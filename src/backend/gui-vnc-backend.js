@@ -144,8 +144,13 @@ class VncBackend {
   }
 
   _preflight() {
+    // Seamless per-window mode additionally needs xdotool (window tracking);
+    // without it the desktop runs but no popups ever appear, so require it here
+    // so a missing dependency surfaces as a clear error instead of silence.
+    const need = ['Xvfb', 'x11vnc'].concat(this._seamless ? ['xdotool'] : []);
+    const check = need.map((b) => `command -v ${b} >/dev/null`).join(' && ');
     return new Promise((resolve, reject) => {
-      this._conn.exec('command -v Xvfb >/dev/null && command -v x11vnc >/dev/null && echo OK', (err, stream) => {
+      this._conn.exec(`${check} && echo OK`, (err, stream) => {
         if (err) { reject(err); return; }
         let out = '';
         stream.on('data', (d) => { out += d.toString('utf8'); });
