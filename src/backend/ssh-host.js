@@ -211,8 +211,11 @@ class SshHost {
     const env = extraEnv && Object.keys(extraEnv).length ? extraEnv : null;
     if (env) {
       const prefix = Object.keys(env).map((k) => `${k}='${String(env[k]).replace(/'/g, "'\\''")}'`).join(' ');
-      // exec a login shell with the env prefixed on its command line.
-      conn.exec(`${prefix} exec \${SHELL:-/bin/sh} -l`, { pty: shellOpts }, cb);
+      // Exec an INTERACTIVE (non-login) shell with the env prefixed — matches
+      // conn.shell() semantics. Deliberately NOT a login shell (`-l`): sourcing
+      // /etc/profile + ~/.*profile can enable terminal mouse-reporting (which
+      // disables xterm drag-selection) or override DISPLAY.
+      conn.exec(`${prefix} exec \${SHELL:-/bin/sh}`, { pty: shellOpts }, cb);
     } else {
       conn.shell(shellOpts, cb);
     }
