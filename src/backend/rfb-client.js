@@ -139,7 +139,11 @@ class RfbClient {
     if (!this.width || !this.height || this.width > 8192 || this.height > 8192) {
       throw new Error('rfb-bad-framebuffer-size');
     }
-    const nameLen = Math.min(si.readUInt32BE(20), MAX_NAME);
+    // Fail (don't clamp) on an oversized length: reading fewer bytes than the
+    // server declared would leave the remainder in the stream and desync every
+    // subsequent message.
+    const nameLen = si.readUInt32BE(20);
+    if (nameLen > MAX_NAME) throw new Error('rfb-name-too-long');
     this.name = (await this._r.read(nameLen)).toString('latin1');
     // Now that the framebuffer size is known, a single Raw rect is at most this big.
     this._r.setMax(Math.max(MAX_ZRLE_BLOCK, this.width * this.height * 4 + 65536));
@@ -244,7 +248,9 @@ class RfbClient {
       } else if (t === 2) { /* Bell — no payload */ }
       else if (t === 3) {                        // ServerCutText
         const h = await this._r.read(7);
-        const len = Math.min(h.readUInt32BE(3), MAX_CUTTEXT);
+        // Fail (don't clamp) on oversize: a short read would desync the stream.
+        const len = h.readUInt32BE(3);
+        if (len > MAX_CUTTEXT) throw new Error('rfb-cuttext-too-long');
         this._emit('cut', (await this._r.read(len)).toString('latin1'));
       } else throw new Error('rfb-unknown-message: ' + t);
     }
