@@ -102,10 +102,16 @@ class VncBackend {
   closeWindow(id) {
     if (this._closed || !/^\d+$/.test(String(id))) return;
     const d = this._display;
-    this._conn.exec(
-      `export DISPLAY=:${d}; xdotool windowclose ${id} 2>/dev/null; ` +
-      `( sleep 1; xdotool getwindowname ${id} >/dev/null 2>&1 && xdotool windowkill ${id} 2>/dev/null ) & true`,
-      (e, s) => { if (s) { s.on('data', () => {}); s.stderr.on('data', () => {}); } });
+    // Synchronous (no backgrounding — a backgrounded killer can be SIGHUP'd when
+    // the exec channel closes): try a graceful WM_DELETE, wait up to ~1s for the
+    // app to exit, then force-kill the X client if it is still there.
+    const script = [
+      `export DISPLAY=:${d}`,
+      `xdotool windowclose ${id} 2>/dev/null`,
+      `for i in 1 2 3 4; do xdotool getwindowname ${id} >/dev/null 2>&1 || exit 0; sleep 0.25; done`,
+      `xdotool windowkill ${id} 2>/dev/null; true`,
+    ].join('; ');
+    this._conn.exec(script, (e, s) => { if (s) { s.on('data', () => {}); s.stderr.on('data', () => {}); } });
   }
 
   /**
