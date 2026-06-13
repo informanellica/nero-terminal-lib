@@ -1,0 +1,112 @@
+'use strict';
+
+/**
+ * @file GuiSession — backend-agnostic coordinator for the "internal GUI display"
+ * feature. It owns one GUI backend (Chromium/CDP today; a VNC backend can be
+ * added later), assigns a monotonic sequence number to each frame, enforces
+ * safety/perf limits (max frame size, max FPS via delayed frame-ack), reports
+ * 1 Hz stats, and exposes a small event surface to the main process.
+ *
+ *   on('frame', { seq, data: Buffer, w, h, format })
+ *   on('state', { state, message })   starting | running | closed | error
+ *   on('stats', { fps, kbps })
+ *
+ * @module backend/gui-session
+ */
+
+const { CdpBackend } = require('./gui-cdp-backend');
+
+const MAX_FRAME_BYTES = 8 * 1024 * 1024;
+
+class GuiSession {
+  /**
+   * @param {object} opts
+   * @param {import('ssh2').Client} opts.connection  ready ssh2 connection (from SshHost.connection).
+   * @param {'chromium'} [opts.backend='chromium']
+   * @param {number} [opts.width=1280] @param {number} [opts.height=720]
+   * @param {number} [opts.quality=60]
+   * @param {number} [opts.maxFps=30]
+   * @param {string} [opts.url='about:blank']
+   * @param {string[]} [opts.extraArgs]
+   */
+  constructor(opts = {}) {
+    this._opts = opts;
+    this._listeners = { frame: [], state: [], stats: [] };
+    this._backend = null;
+    this._seq = 0;
+    this._maxFps = Math.max(1, Math.min(60, opts.maxFps || 30));
+    this._lastAck = 0;
+    this._closed = false;
+    // 1 Hz stats counters
+    this._frameCount = 0;
+    this._byteCount = 0;
+    this._statsTimer = null;
+  }
+
+  on(event, cb) { (this._listeners[event] || (this._listeners[event] = [])).push(cb); return this; }
+  _emit(event, payload) { for (const cb of (this._listeners[event] || []).slice()) { try { cb(payload); } catch (e) { console.error(e); } } }
+
+  /** Create the backend, start streaming, begin stats. Rejects on fatal startup error. */
+  async open() {
+    const o = this._opts;
+    const backendOpts = {
+      conn: o.connection,
+      width: Math.max(1, Math.min(3840, o.width || 1280)),
+      height: Math.max(1, Math.min(2160, o.height || 720)),
+      quality: o.quality || 60,
+      url: o.url || 'about:blank',
+      extraArgs: o.extraArgs,
+    };
+    if ((o.backend || 'chromium') !== 'chromium') throw new Error('unsupported-backend');
+    this._backend = new CdpBackend(backendOpts);
+    this._backend.on('state', (s) => this._emit('state', s));
+    this._backend.on('frame', (f) => this._onBackendFrame(f));
+    try {
+      await this._backend.start();
+    } catch (e) {
+      this._emit('state', { state: 'error', message: (e && e.message) || 'gui-open-failed' });
+      throw e;
+    }
+    this._statsTimer = setInterval(() => {
+      this._emit('stats', { fps: this._frameCount, kbps: Math.round(this._byteCount / 1024) });
+      this._frameCount = 0; this._byteCount = 0;
+    }, 1000);
+  }
+
+  _onBackendFrame(f) {
+    if (this._closed || !f || !f.data) return;
+    if (f.data.length > MAX_FRAME_BYTES) return;   // guard against decompression bombs
+    this._frameCount++;
+    this._byteCount += f.data.length;
+    const seq = ++this._seq;
+    this._emit('frame', { seq, data: f.data, w: f.w, h: f.h, format: 'jpeg' });
+  }
+
+  /**
+   * Renderer paint confirmation. Releases the backend's frame-ack (driving
+   * Chromium to send the next frame), but no sooner than the max-FPS interval.
+   * @param {number} _seq  echoed frame sequence (single frame is ever in flight).
+   */
+  ackFrame(_seq) {
+    if (this._closed || !this._backend) return;
+    const minInterval = 1000 / this._maxFps;
+    const now = Date.now();
+    const wait = Math.max(0, minInterval - (now - this._lastAck));
+    const doAck = () => { if (this._closed || !this._backend) return; this._lastAck = Date.now(); this._backend.ackFrame(); };
+    if (wait > 0) setTimeout(doAck, wait); else doAck();
+  }
+
+  input(msg) { if (this._backend) this._backend.input(msg); }
+  resize(width, height, dpr) { if (this._backend) this._backend.resize(width, height, dpr); }
+  navigate(url) { if (this._backend) this._backend.navigate(url); }
+
+  close() {
+    if (this._closed) return;
+    this._closed = true;
+    if (this._statsTimer) { clearInterval(this._statsTimer); this._statsTimer = null; }
+    if (this._backend) { try { this._backend.close(); } catch (_) {} this._backend = null; }
+    this._emit('state', { state: 'closed' });
+  }
+}
+
+module.exports = { GuiSession };

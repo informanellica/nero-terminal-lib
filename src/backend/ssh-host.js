@@ -174,7 +174,7 @@ class SshHost {
     this._ssh2 = options.ssh2 || require('ssh2');
     this._conn = null;
     this._stream = null;
-    this._listeners = { data: [], exit: [] };
+    this._listeners = { data: [], exit: [], ready: [] };
     this._disposed = false;
     this._exited = false;
     this._lineResolve = null;   // active in-terminal line prompt
@@ -210,6 +210,9 @@ class SshHost {
     this._conn = conn;
 
     conn.on('ready', () => {
+      // Signal that the ssh2 connection is authenticated and usable — e.g. for
+      // GuiSession to open exec/forwarded channels on it (see `connection`).
+      this._emit('ready');
       const shellOpts = { term: o.term, cols: o.cols, rows: o.rows };
       if (o.x11) shellOpts.x11 = { single: false, screen: 0 };
       conn.shell(shellOpts, (err, stream) => {
@@ -340,6 +343,17 @@ class SshHost {
 
   get pid() { return null; }
 
+  /** @returns {true} marks this host as SSH-backed (PtyHost has no such flag). */
+  get isSsh() { return true; }
+
+  /**
+   * The underlying ssh2 `Client`, or `null` before {@link start}/after dispose.
+   * Internal use by GuiSession to open exec / forwarded (direct-tcpip) channels
+   * on the same connection; do not use for the terminal data path.
+   * @returns {?import('ssh2').Client}
+   */
+  get connection() { return this._conn; }
+
   dispose() {
     if (this._disposed) return;
     this._disposed = true;
@@ -347,7 +361,7 @@ class SshHost {
     try { if (this._stream) this._stream.end(); } catch (_) {}
     try { if (this._conn) this._conn.end(); } catch (_) {}
     this._stream = null; this._conn = null;
-    this._listeners = { data: [], exit: [] };
+    this._listeners = { data: [], exit: [], ready: [] };
   }
 
   _fail(err) {
